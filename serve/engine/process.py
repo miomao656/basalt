@@ -58,7 +58,8 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
+from serve.engine.errors import (EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, KvRoom,
+                                 WakeBlocked, split_err)
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
@@ -565,6 +566,12 @@ class ProcessEngine:
                 self.ended = True                           # output closed: it is gone
                 if line and line.startswith("ERR"):         # why it exited, when no request read it
                     self.last_err = line[4:].strip()
+            # a request queued for KV room waits on slot_cv: wake it so it finds the engine gone instead of waiting on
+            # room that will never come (pump thread: slot_cv exists by the time it starts)
+            slot_cv = getattr(self, "slot_cv", None)
+            if slot_cv is not None:
+                with slot_cv:
+                    slot_cv.notify_all()
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
@@ -1329,6 +1336,13 @@ class ProcessEngine:
 
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
+    # A request the engine answered BWAIT waits for a slot to end. `ROOM_WAIT_S` bounds that wait: the engine is up but
+    # no room came, so the request ends with a named error instead of holding the client forever. Refusals with no slot
+    # running cannot be cured by waiting (nothing can free room), so after `ROOM_REFUSE_IDLE_MAX` of them it ends.
+    ROOM_WAIT_S = 900.0
+    ROOM_REFUSE_IDLE_MAX = 5
+    ROOM_HEARTBEAT_S = 10.0
+
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
         already waiting go first."""
@@ -1471,6 +1485,8 @@ class ProcessEngine:
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
         place = self.admission.arrive()   # this request's place in the line for KV room
+        room_refusals, asked_ends = 0, None   # BWAIT answers so far, and slot_ends when the last ask went out
+        room_deadline = 0.0                    # when the whole wait for room ends (set at the first refusal)
         yields, solo_again = 0, 0
         carry = [0, 0, 0]         # draft counts (accepted, offered) and windows of the runs before the current one
         first, last0 = [], self.last   # reused prefix of the first run; `last` before this request's first DONE
@@ -1653,6 +1669,9 @@ class ProcessEngine:
                             self.slot_q[slot].get_nowait()
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
                             more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
+                            # the slot-end count when this ask goes out: a BDONE the pump counts while the engine
+                            # answers is then a reason to ask again (slots.py: `ends` is "when it last asked")
+                            asked_ends = self.slot_ends
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._send(f"{head} {ref()}")
@@ -1679,22 +1698,48 @@ class ProcessEngine:
                         if self._ctl_result and self._ctl_result[0] == "wait":
                             # no KV room for it now: the slot goes back and the request asks again once a slot ends
                             phase = "none"
+                            room_refusals += 1
+                            refused_in = slot
+                            idle = False
                             with self.slot_cv:
-                                ends = self.slot_ends
-                                self.admission.room_refused(place, ends)
+                                # the refusal belongs to the ask that went out, so a BDONE counted since is a reason to
+                                # ask again: `ends` is the slot-end count when the request last asked (slots.py)
+                                self.admission.room_refused(place, self.slot_ends if asked_ends is None else asked_ends)
                                 self.slot_busy[slot] = False
+                                idle = not any(self.slot_busy)
                                 self.slot_cv.notify_all()
+                            if room_refusals == 1:
+                                # one deadline for the whole wait, not one per refusal: a refusal loop must still end
+                                room_deadline = time.monotonic() + self.ROOM_WAIT_S
+                                print(f"[server] waiting for KV room: {size()} tokens, slot {refused_in}", flush=True)
                             slot, slot_gen = None, None
                             self._release_control()
                             holding = False
+                            if idle and room_refusals >= self.ROOM_REFUSE_IDLE_MAX:
+                                # nothing runs that could end and give the room back: asking again cannot help
+                                raise KvRoom(f"the KV pool has no room for this request ({size()} tokens) and no slot "
+                                             f"is running that could free it (the engine refused it {room_refusals} "
+                                             f"times); retry when the model is less loaded")
                             beat = time.monotonic()
+                            if idle and room_refusals > 1:
+                                # nothing runs, so the room line says ask now: asking again at once only spins. Back off
+                                # (the deadline below still bounds the whole wait)
+                                time.sleep(min(5.0, 0.25 * 2 ** min(room_refusals - 2, 5)))
                             while not cancel.is_set():
+                                if not self.alive() and not getattr(self, "starting", False):
+                                    # the engine ended while queued: end now rather than wait for room nobody will free
+                                    raise self._died()
+                                now = time.monotonic()
+                                if now >= room_deadline:
+                                    raise KvRoom(f"the KV pool did not free room for this request ({size()} tokens) "
+                                                 f"within {int(self.ROOM_WAIT_S)} s")
                                 with self.slot_cv:
                                     if self.admission.room_may_ask(place, self.slot_ends, not any(self.slot_busy)):
                                         break
-                                    self.slot_cv.wait(timeout=1.0)
-                                if time.monotonic() - beat >= 10.0:
-                                    beat = time.monotonic()
+                                    self.slot_cv.wait(timeout=min(5.0, 0.25 * 2 ** min(room_refusals - 1, 5)))
+                                now = time.monotonic()
+                                if now - beat >= self.ROOM_HEARTBEAT_S:
+                                    beat = now
                                     yield None
                             if cancel.is_set():
                                 return

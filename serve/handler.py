@@ -22,8 +22,8 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
-from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, ServerStarting)
+from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, KvRoom,
+                                 ModelBusy, ModelUnavailable, ServerStarting)
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -832,7 +832,7 @@ def make_handler(target: Service | Router):
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except ServerStarting as e:
                 self._starting(e)
-            except (GpuBusy, EngineStarting, ModelUnavailable) as e:
+            except (GpuBusy, EngineStarting, ModelUnavailable, KvRoom) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
             except EngineDied as e:                          # before the answer started
                 self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
@@ -1052,7 +1052,7 @@ def make_handler(target: Service | Router):
                 return self._json(e.status, e.body())
             except ModelBusy as e:
                 return self._json(409, responses_error_body(str(e), "server_error", code="model_busy"))
-            except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
+            except (GpuBusy, EngineStarting, EngineStuck, EngineDied, KvRoom) as e:
                 return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
             cancel = self._client_cancel()
 

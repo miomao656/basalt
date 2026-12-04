@@ -1267,6 +1267,15 @@ if(BASALT_COPY_EVICTION_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(copy_eviction_test PROPERTIES TIMEOUT 2400 SKIP_RETURN_CODE 77)
 endif()
 
+# a DeepSeek prompt read's stall report names the layer the read was in: freeze the engine past --stall-seconds and the
+# watchdog's report must say so (configure with -DBASALT_DEEPSEEK_MODEL=/path/to/deepseek41.basalt)
+if(BASALT_DEEPSEEK_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME deepseek_stall_stage_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/deepseek_stall_stage_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_DEEPSEEK_MODEL})
+  set_tests_properties(deepseek_stall_stage_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+endif()
+
 # a batch slot stopped by its client holds what the client saw, so the conversation continues without a re-read (same model
 # variable as above)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)

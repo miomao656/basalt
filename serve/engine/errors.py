@@ -63,6 +63,11 @@ class ClientGone(Exception):
     """The client left while its request waited for its model's turn."""
 
 
+class KvRoom(RuntimeError):
+    """The KV pool cannot hold the request now and nothing runs that could free room (a 503: retry later). The engine is
+    up and healthy; the request is not malformed. Raised instead of asking for room forever."""
+
+
 class EngineStuck(RuntimeError):
     """The engine survived QUIT, terminate and kill."""
 

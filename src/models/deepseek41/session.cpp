@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
@@ -1967,6 +1968,7 @@ private:
 
     // `T` rows at pos..; with T > 1 every row's pick lands in next[T] and the rows stay until a later call drops those past it.
     bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out) {
+        core::progress_at("generating, at token", pos);   // a stall during generation names the token
         const size_t n = (size_t) g_.n_embd;
         struct EndOnFirst {   // every entry point is served from the first card: the window ends where it began
             Session& s;
@@ -2029,6 +2031,7 @@ private:
         const auto engram_project = [&](size_t k, int il, void* s) { return engram_project_of(il, T, s, erow_d_[k], eq8_[k], ekv_[k]); };
 
         for (int il = 0; il < g_.n_layers; ++il) {
+            core::progress_tick();   // a layer served: the stall report tells stopped (0) from slow
             const int card_run = m_.card_of(il);   // the card current runs this layer
             if (split_ && il == xcut_) {   // the window crosses to the head card: its last tail, the rows, the taps
                 if (tail_pending) {

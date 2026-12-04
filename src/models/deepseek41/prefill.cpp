@@ -5,6 +5,7 @@
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill.hpp"
@@ -614,6 +615,9 @@ private:
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
         for (int il = 0; il < n_run; ++il) {
+            // where a stall names the read: the layer, and the chunk it is in (the watchdog reads these two stores)
+            core::progress_at("reading the prompt, layer", il, pos0);
+            core::progress_tick();
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];

@@ -15,6 +15,7 @@ from unittest import mock
 
 from serve.frontend import ChatTemplate
 from serve.engine.process import ProcessEngine
+from serve.engine.slots import AdmissionQueue
 from serve.handler import serve
 from serve.prompt import REPLY_KEY
 from serve.service import Service
@@ -41,6 +42,7 @@ ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
 MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
 nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 bwait = int(args[args.index("--bwait") + 1]) if "--bwait" in args else 0   # admissions beside a running slot answered BWAIT
+bwait_any = "--bwait-any" in args   # every admission answered BWAIT, even with nothing running
 STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
 CH = 4096 if s0 else 32
@@ -201,8 +203,9 @@ while True:
         if lp is not None and bytes(int(x) & 255 for x in ids).find(b"PIPELINED") >= 0:   # as a layer-split engine
             print("ERR sampling logprobs: pipelined batch groups are not supported", flush=True)
             continue
-        if bslot is not None and bwait > 0 and active:   # no KV room beside the running slots: nothing ran
-            bwait -= 1
+        if bslot is not None and (bwait_any or (bwait > 0 and active)):   # no KV room: nothing ran
+            if not bwait_any:
+                bwait -= 1
             if log:
                 log.write(f"BWAIT {slot}\n"); log.flush()
             print(f"BWAIT {slot}", flush=True)
@@ -353,7 +356,7 @@ class ParallelService(unittest.TestCase):
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False):
+              continuous=False, share_head=False, bwait_any=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -373,6 +376,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--pms"] if pms else []
         extra += ["--windows"] if windows else []
         extra += ["--bwait", str(bwait)] if bwait else []
+        extra += ["--bwait-any"] if bwait_any else []
         extra += ["--continuous"] if continuous else []
         extra += ["--share-head"] if share_head else []
         with mock.patch.object(subprocess, "Popen",
@@ -495,9 +499,11 @@ class ParallelService(unittest.TestCase):
 
     def test_an_admission_without_kv_room_waits_for_a_slot_to_end(self):
         # BWAIT: the engine had no KV room for the second request beside the first; it asks again after the first's
-        # BDONE and is served
-        self.start(2, bwait=1)
-        res = self.race("first question LONGREPLY", "second question")
+        # BDONE and is served. A short heartbeat period makes the wait emit the keep-alive heartbeat it sends every
+        # ROOM_HEARTBEAT_S instead of the test waiting ten seconds for it.
+        with mock.patch.object(ProcessEngine, "ROOM_HEARTBEAT_S", 0.01):
+            self.start(2, bwait=1)
+            res = self.race("first question LONGREPLY", "second question")
         self.assertEqual(res["first question LONGREPLY"][0], "ok, " + "la " * 15 + "done.")
         self.assertEqual(res["second question"][0], "ok, done.")
         log = self.log.read_text().splitlines()
@@ -526,6 +532,63 @@ class ParallelService(unittest.TestCase):
         lens = [int(x.split()[2]) for x in log if x.startswith("BGEN")]
         self.assertEqual(len(lens), 3, log)
         self.assertLess(lens[1], lens[2], log)
+
+    def test_a_queued_request_ends_when_the_engine_dies(self):
+        """A request queued for KV room wakes on the engine's death and fails as a 503 instead of waiting forever."""
+        with mock.patch.object(ProcessEngine, "ROOM_REFUSE_IDLE_MAX", 10 ** 6):
+            self.start(2, bwait=999, bwait_any=True, continuous=True)   # every admission is refused
+            err = []
+
+            def queued():
+                try:
+                    self.chat("a question the pool never has room for")
+                except urllib.error.HTTPError as e:
+                    err.append(e.code)
+                except Exception as e:                     # noqa: BLE001 - reported below
+                    err.append(e)
+            wait = threading.Thread(target=queued, daemon=True)
+            wait.start()
+            deadline = time.time() + 10
+            while time.time() < deadline and "BWAIT" not in self.log.read_text():
+                time.sleep(0.02)
+            self.assertIn("BWAIT", self.log.read_text())
+            time.sleep(0.3)                                # let it enter the wait for room
+            self.engine.proc.kill()                        # the engine dies while the request waits for room
+            wait.join(20)
+            self.assertEqual(err, [503], err)
+
+    def test_a_queued_request_gives_up_when_no_slot_can_free_room(self):
+        """Refused with nothing running: nothing can free the room, so the request ends (503) instead of asking forever."""
+        self.start(2, bwait=999, bwait_any=True, continuous=True)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.chat("a request the pool never has room for")
+        self.assertEqual(caught.exception.code, 503)
+        # the fake logs the refusal (and not the denied BGEN): one per attempt, and no more than the cap allows
+        asked = [x.split()[0] for x in self.log.read_text().splitlines()]
+        self.assertEqual(asked.count("BWAIT"), ProcessEngine.ROOM_REFUSE_IDLE_MAX, asked)
+
+    def test_a_queued_request_times_out(self):
+        """The wait for room is bounded: a refusal that never resolves ends at ROOM_WAIT_S with a 503."""
+        with mock.patch.object(ProcessEngine, "ROOM_WAIT_S", 1.0), \
+                mock.patch.object(ProcessEngine, "ROOM_HEARTBEAT_S", 0.05), \
+                mock.patch.object(ProcessEngine, "ROOM_REFUSE_IDLE_MAX", 10 ** 6):
+            self.start(2, bwait=999, bwait_any=True, continuous=True)
+            started = time.time()
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.chat("a request the pool never has room for")
+            self.assertEqual(caught.exception.code, 503)
+            self.assertLess(time.time() - started, 30)
+
+    def test_a_responses_request_refused_for_room_answers_503(self):
+        """The Responses API plans its request before the reply starts, so a refusal for room is a 503 there."""
+        self.start(2, bwait=999, bwait_any=True, continuous=True)
+        body = {"model": "basalt", "input": "a request the pool never has room for", "max_output_tokens": 8}
+        req = urllib.request.Request(self.base + "/v1/responses", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(req, timeout=30)
+        self.assertEqual(caught.exception.code, 503)
+        self.assertIn(b"no room for this request", caught.exception.read())
 
     def test_a_long_prompt_gives_way_to_a_short_one(self):
         """A long solo prompt read gives way at a chunk boundary to a short request, then continues and is answered."""
@@ -2091,6 +2154,30 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
         self.assertAlmostEqual(e.last["prompt_ms"], 500.4, places=2)
         self.assertEqual((e.last["drafts_accepted"], e.last["drafts_offered"], e.last["windows"]), (3, 6, 3))
         self.assertFalse(any(e.slot_busy))
+
+
+
+
+class AdmissionQueueTest(unittest.TestCase):
+    """The line for KV room, without an engine: who may ask, and when."""
+
+    def test_a_slot_end_counted_since_the_ask_lets_the_request_ask_again(self):
+        q = AdmissionQueue()
+        w = q.arrive()
+        q.room_refused(w, 7)                          # refused; the ask went out when slot_ends was 7
+        self.assertFalse(q.room_may_ask(w, 7, False))  # no slot ended since that ask: it must wait
+        self.assertTrue(q.room_may_ask(w, 8, False))   # a slot ended since: ask again
+        self.assertTrue(q.room_may_ask(w, 7, True))    # nothing runs: ask again now
+
+    def test_only_the_oldest_waiter_may_ask(self):
+        q = AdmissionQueue()
+        old, new = q.arrive(), q.arrive()
+        q.room_refused(old, 3)
+        q.room_refused(new, 3)
+        self.assertFalse(q.room_may_ask(new, 4, False), "a newer request passed an older one")
+        self.assertTrue(q.room_may_ask(old, 4, False))
+        q.room_leave(old)                             # the head left: the next one asks at once
+        self.assertTrue(q.room_may_ask(new, 3, False))
 
 
 if __name__ == "__main__":
