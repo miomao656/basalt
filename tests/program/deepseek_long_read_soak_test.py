@@ -56,16 +56,19 @@ class Engine:
         return line.rstrip("\n")
 
     def stop(self) -> None:
+        # QUIT, then WAIT for the engine to exit: a killed-but-unreaped engine still holds the card for a moment, and the
+        # test that runs next (the stall test in the same ctest run) then finds the GPU busy and exits before READY.
         try:
             if self.p.stdin is not None:
                 self.p.stdin.write("QUIT\n")
                 self.p.stdin.flush()
-        except OSError:
-            pass
-        try:
-            self.p.kill()
-        except OSError:
-            pass
+            self.p.wait(timeout=60)
+        except (OSError, Exception):   # noqa: BLE001 - a dead or wedged engine is killed below
+            try:
+                self.p.kill()
+                self.p.wait(timeout=30)
+            except (OSError, Exception):
+                pass
         self.log.close()
 
 
