@@ -160,6 +160,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | --- | --- | --- | --- | --- |
 | `stall-seconds` | engine | seconds | 60 (`0` = never) | End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076). |
 
+The engine writes what every part was doing before it ends, and `--stall-stacks` adds every thread's stack: [diagnostics](diagnostics.md#stalls).
+
 ## Conversation cache
 
 | Setting | Where | Type, values | Default | What it does |

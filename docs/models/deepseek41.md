@@ -24,6 +24,9 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
 
 ## Memory
 
+- **Token embeddings:** the table stays in the pack (it is not copied to the card or RAM). It is warmed for the file
+  cache at the start, so a prompt's rows are cache reads rather than cold disk reads, and a chunk reads its 512-token
+  group on four threads, each dequantizing its own rows.
 - **Start:** experts are dealt out in routing order and loaded once per start, the same way on one card and two. A peer card
   ([cards](#cards)) holds experts nowhere else has. When RAM cannot take the rest, the main
   card holds the most routed ones too (homes, sized to stay through a prompt at the full context); then RAM, most routed first; the

@@ -32,8 +32,23 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
+| `--stall-stacks` | serve | On a stall, write every engine thread's stack to a file under `--stall-dump` (Linux; a
+platform without the dump says so at the start). |
+| `--stall-dump DIR` | serve | Where those dumps go (default `basalt-stalls`). |
 | `--decode-timing` | serve | One line per request on where decode time went. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time). |
+
+## Stalls
+
+A served request that stops making progress for `stall-seconds` (default 60) ends the engine so the server starts it
+again. Before it does, the engine writes what every part was doing: the stage and its position (a prompt read names the
+layer and the chunk it is in; decode names the token), the expert pool's per-worker state, the threads waiting for the
+disk, and the memory. With `--stall-stacks` it also writes one block per engine thread - the frames each thread was in -
+to a file under `--stall-dump`, so the wait site is named rather than inferred; a thread that cannot answer is named as
+such instead of holding the report.
+
+A pack whose prompt layers read experts from the SSD can legitimately take longer than a decode step in one layer: raise
+`--stall-seconds` for it ([stalled requests](index.md#stalled-requests)).
 
 ## Dumps and speculation tests
 

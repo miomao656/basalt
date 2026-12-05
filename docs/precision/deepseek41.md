@@ -89,7 +89,8 @@ Paired by chunk, the KLD difference is +0.00016 (95% CI -0.00113 to +0.00145) an
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
 read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-prompt-skip` runs every row.
 
-- The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
+- The math is the same: a **parity dump** of an 8K read against a full read is byte-identical layer by layer (the
+  diagnostic dump, not the served text).
 - In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - State is saved or resumed only at a read's end.
@@ -153,7 +154,10 @@ CPU and bus picks: the run's `TIER final` line. Quality: the gate at 100 chunks 
 On two cards only 7.6% of picks miss both GPUs, so each flag has less to win and less to cost than on one card: `--route-prior 0.1`
 cuts conv's window by 15% for +0.002 KLD, `--route-tail-skip 5` (31% of the misses dropped) by 8% within the gate's noise, and
 `--route-tail-skip 3` (77% dropped) by 23% for +0.006. A KLD step under about 0.002 is placement noise: routing follows the tiers,
-which follow the run's history.
+which follow the run's history. Read the 0.002-scale steps with that in mind: the **two flags-off runs on this page**
+(UD-IQ1_M in [the pack table](#against-the-bf16-reference): 3.0456 / 0.2779 / 83.88%; the row above: 3.0482 / 0.2803 / 83.84%)
+differ by 0.0024 KLD and 0.04 points of top-1 at different placements, so a single 100-chunk run cannot resolve a step of that
+size. Treat the small-flag costs here as upper bounds until a paired run (the same placement twice) is taken.
 
 `--route-prior` on one card: UD-IQ1_M on a 32 GB card with a 123 GiB RAM tier
 at 475 W, 100 chunks against the BF16 base (2.7314 PPL there), `--seed 1`, two runs per row:
