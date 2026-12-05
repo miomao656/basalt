@@ -14,30 +14,31 @@ constexpr int kRouteTailSkipMaxK = 16;   // the most routed experts per token of
 }  // namespace
 
 bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& code) {
-    if (a == "--route-tail-skip") {   // the value is optional: an integer when one follows
+    if (a == "--route-tail-skip") {   // the value is optional: 0 (off) to k-1 when one follows
         r.tail_skip = RouteFlags::kTailSkipBare;
         if (args.peek() != nullptr) {
             char* e = nullptr;
             const long v = std::strtol(args.peek(), &e, 10);
             if (e != args.peek() && *e == '\0') {
                 args.take();
-                if (v < 1 || v >= kRouteTailSkipMaxK) {
-                    basalt::log::error("basalt", "--route-tail-skip: R must be 1..k-1 (k: the model's routed experts per token)");
+                if (v < 0 || v >= kRouteTailSkipMaxK) {   // 0 is off, the same rule as not giving the flag
+                    basalt::log::error("basalt", "--route-tail-skip: R must be 0 (off) to k-1 (k: the model's routed "
+                                                 "experts per token)");
                     code = 2;
                     return true;
                 }
                 r.tail_skip = (int) v;
             }
         }
-    } else if (a == "--route-prior") {   // the value is optional: a number in (0, 16] when one follows
+    } else if (a == "--route-prior") {   // the value is optional: a number in [0, 16] when one follows
         r.prior = RouteFlags::kPriorBare;
         if (args.peek() != nullptr) {
             char* e = nullptr;
             const float v = std::strtof(args.peek(), &e);
             if (e != args.peek() && *e == '\0') {
                 args.take();
-                if (!(v > 0.0f && v <= 16.0f)) {
-                    basalt::log::error("basalt", "--route-prior: LAMBDA must be in (0, 16]");
+                if (!(v >= 0.0f && v <= 16.0f)) {   // 0 is off: the plain router, bit for bit (router.hpp)
+                    basalt::log::error("basalt", "--route-prior: LAMBDA must be in [0, 16] (0 = off)");
                     code = 2;
                     return true;
                 }

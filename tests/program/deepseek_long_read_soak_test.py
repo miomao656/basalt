@@ -3,10 +3,11 @@
 
     deepseek_long_read_soak_test.py ENGINE MODEL.basalt [ENGINE ARGS...]
 
-Issue #1317: a 279,027-token cold read on one slot, beside a generating slot, stopped on its last chunk and the 60 s
-stall watchdog ended the engine; the read's work was lost and the client's turn with it. This test runs that shape at
-two slots and holds the engine to its own watchdog: both requests finish, no stall report is logged, no engine exits
-under the run, and the read's progress reaches the prompt.
+Issue #1317: a 279,027-token cold read started on one slot while the other slot was in a long generation; the read
+stopped on its last chunk and the 60 s stall watchdog ended the engine. This test runs that ordering - the short
+request first so it is admitted and decoding, the long read a couple of seconds later on the other slot - and holds the
+engine to its own watchdog: both finish, no stall report is logged, the engine never exits under the run, and the
+read's progress reaches the prompt.
 
 The prompts are token ids (a read's cost is its length and its routing, not its text): the engine reads them through the
 same prompt path either way.
@@ -21,8 +22,9 @@ import time
 from pathlib import Path
 
 READ_TOKENS = 270000          # the issue's 279K read, a little smaller so the test fits a 300K context
-SHORT_TOKENS = 6000
-START_AFTER_S = 6.0           # the second request arrives this long into the read (as in #1317)
+SHORT_TOKENS = 6000           # the request that decodes while the read runs (the issue's other slot)
+GEN_TOKENS = 6000             # ... and it must still be generating when the read starts: the issue's was 56 s long
+START_AFTER_S = 2.0           # the read starts this long into the generation
 
 
 class Engine:
@@ -78,18 +80,21 @@ def main() -> int:
     ap.add_argument("model")
     ap.add_argument("--read-tokens", type=int, default=READ_TOKENS)
     ap.add_argument("--max-context", type=int, default=300000)
+    ap.add_argument("--gen-tokens", type=int, default=GEN_TOKENS)
     args, extra = ap.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
     with tempfile.TemporaryDirectory(prefix="deepseek_soak_") as tmp:
         log = Path(tmp) / "engine.log"
         eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--kv", "fp8",
-                      "--max-context", str(args.max_context), "--spec", "0", *extra], log)
+                      "--max-context", str(args.max_context), "--spec", "0", "--gpu", "0,1", "--gpu-mode", "peer",
+                      "--gpu-share", "1,1", *extra], log)
         try:
             eng.wait_ready()
-            eng.send("BGEN 0 8 temperature=0 " + ids(args.read_tokens, 1))
+            # the requesting slot first: it is admitted and decoding before the read arrives, as in the issue
+            eng.send(f"BGEN 0 {args.gen_tokens} temperature=0 " + ids(SHORT_TOKENS, 2))
             time.sleep(START_AFTER_S)
-            eng.send("BGEN 1 8 temperature=0 " + ids(SHORT_TOKENS, 2))
+            eng.send("BGEN 1 8 temperature=0 " + ids(args.read_tokens, 1))
             long_done = short_done = False
             read_reached = 0
             refusals = 0
@@ -124,8 +129,8 @@ def main() -> int:
                 raise AssertionError(f"the watchdog ended the engine under the run: {report}")
             if read_reached < args.read_tokens - 1:
                 raise AssertionError(f"the read stopped at {read_reached} of {args.read_tokens} tokens")
-            print(f"soak: {args.read_tokens}-token read reached {read_reached}, {refusals} refusal(s), both requests done",
-                  flush=True)
+            print(f"soak: {args.read_tokens}-token read on slot 1 reached {read_reached} beside a {args.gen_tokens}-token "
+                  f"generation on slot 0, {refusals} refusal(s), both done", flush=True)
             print("deepseek_long_read_soak_test: PASS", flush=True)
             return 0
         finally:
