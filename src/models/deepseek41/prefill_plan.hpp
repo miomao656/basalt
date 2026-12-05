@@ -44,6 +44,16 @@ inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
 
+/// The tokens a chunk's prompt workspaces are planned for: the read still ahead of it, or the plan the read opened with
+/// when that is smaller. A later chunk is planned for what is left, so the caches that grew under the read do not have to
+/// fit a plan made before they did - which is the last, smallest chunk that could not, and was refused.
+inline int reopen_plan_tokens(int reopen_plan, int total_tokens, int n_tokens) {
+    const int left = total_tokens > n_tokens ? total_tokens : n_tokens;
+    return reopen_plan > 0 && reopen_plan < left ? reopen_plan : left;
+}
+/// The plan to try once the one above does not fit: the chunk's own size, so the read goes on smaller instead of stopping.
+inline int fallback_plan_tokens(int plan, int n_tokens) { return plan > n_tokens ? n_tokens : plan; }
+
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;

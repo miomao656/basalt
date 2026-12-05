@@ -110,7 +110,7 @@ public:
         for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
             for (ngram::PleReader::Ticket& t : reads) finish_read(t);
         vis_.reset();
-        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        m_.short_prompt().release(this);
         prefill_.reset();
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -497,7 +497,7 @@ public:
             std::string err;
             const int batched = r.n_tokens;
             // a read closed between chunks for the windows opens again as it was planned
-            const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
+            const int plan_tokens = prefillp::reopen_plan_tokens(reopen_plan_, r.total_tokens, r.n_tokens);
             reopen_plan_ = 0;
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
@@ -516,7 +516,10 @@ public:
                     err.clear();
                     short_prompt_ = false;
                     lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
+                    // a plan made before the caches grew may no longer fit: try the chunk's own size before giving up
+                    const int tighter = prefillp::fallback_plan_tokens(plan_tokens, r.n_tokens);
+                    if (!make_prefill_fit(plan_tokens, err) && (tighter == plan_tokens || !make_prefill_fit(tighter, err)))
+                        return prompt_no_room(err);
                 }
                 prefill_->progress = r.progress;
                 prefill_->live = r.live;
@@ -1159,8 +1162,7 @@ private:
     // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
     bool make_prefill_fit(int tokens, std::string& err) {
         // one session at a time keeps a short read's workspaces (the tier plans for one set): the holder's go first
-        void*& holder = m_.short_prompt_holder();
-        if (holder && holder != this) static_cast<Session*>(holder)->release_short_prompt();
+        if (void* const holder = m_.short_prompt().steal_from(this)) static_cast<Session*>(holder)->release_short_prompt();
         const prefillp::Dims d = m_.prompt_dims();
         // what every card holds is what the chunk gets: a split sizes to the tighter card
         uint64_t free_b = ~0ull, total_b = 0;
@@ -1207,7 +1209,7 @@ private:
             }
             if (fits) {
                 cudaGetLastError();   // a larger size that did not fit left its error behind
-                if (short_prompt_) holder = this;
+                if (short_prompt_) m_.short_prompt().take(this);
                 return true;
             }
             prefill_.reset();
@@ -1237,6 +1239,7 @@ private:
     model::Result prompt_failed(const std::string& err, model::Status status = model::Status::Error) {
         in_prompt_ = false;
         reopen_plan_ = 0;
+        m_.short_prompt().release(this);   // the slot must not name a session whose workspaces are going away
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
         short_prompt_ = false;
@@ -1287,7 +1290,7 @@ private:
         }
     }
     void release_short_prompt() {
-        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
+        m_.short_prompt().release(this);
         if (!short_prompt_) return;
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();

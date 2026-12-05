@@ -97,6 +97,21 @@ int main() {
     CHECK(keep_positions(700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
     CHECK(keep_positions(1048576, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
 
+    // A later chunk reopens its workspaces with what is left of the read, not with the plan the read opened with: the
+    // caches grow under the read ("the caches take their memory before the prompt workspaces do"), so the last and
+    // smallest chunk was the one that could not fit the first chunk's ahead demand, and was refused.
+    {
+        CHECK(reopen_plan_tokens(0, 279000, 16384) == 279000);      // a fresh read plans for what is ahead of it
+        CHECK(reopen_plan_tokens(279000, 16384, 5910) == 16384);    // clamped to what is left
+        CHECK(reopen_plan_tokens(279000, 5910, 5910) == 5910);      // the last chunk plans for itself
+        CHECK(reopen_plan_tokens(4096, 100000, 4096) == 4096);      // a plan smaller than what is left is kept
+        CHECK(reopen_plan_tokens(4096, 100, 100) == 100);           // a plan wider than what is left is clamped
+        CHECK(reopen_plan_tokens(1024, 0, 0) == 0);                 // nothing left to plan for
+        CHECK(fallback_plan_tokens(279000, 5910) == 5910);          // once it does not fit: the chunk, never more
+        CHECK(fallback_plan_tokens(5910, 5910) == 5910);
+        CHECK(fallback_plan_tokens(1000, 4096) == 1000);
+    }
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;
