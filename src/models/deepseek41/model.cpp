@@ -368,6 +368,11 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
 }
 
 bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
+    std::vector<uint8_t> scratch;
+    return embedding_row(token, out, scratch, err);
+}
+
+bool DsModel::embedding_row(int32_t token, float* out, std::vector<uint8_t>& scratch, std::string& err) const {
     const TensorRef* t = pack_.find("token_embd.weight");
     if (!t || (t->type != 14 && t->type != 13 && t->type != 8) || t->shape.size() != 2) {
         err = "token_embd.weight is missing or not Q5_K, Q6_K or Q8_0";
@@ -381,17 +386,18 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const bool q8 = t->type == 8;
     const uint64_t q5_block = 176;
     const uint64_t row_bytes = q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
-    std::vector<uint8_t> row(row_bytes);
-    if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
+    if (scratch.size() < row_bytes) scratch.resize(row_bytes);
+    uint8_t* const row = scratch.data();
+    if (!platform::pread_all(embd_fd_, row, row_bytes, t->offset + (uint64_t) token * row_bytes)) {
         err = "cannot read the embedding row";
         return false;
     }
     if (q8) {
-        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row.data() + b * 34, out + b * 32);
+        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
     } else if (t->type == 13) {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row.data() + b * q5_block, out + b * 256);
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row + b * q5_block, out + b * 256);
     } else {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row.data() + b * 210, out + b * 256);
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row + b * 210, out + b * 256);
     }
     return true;
 }
@@ -711,6 +717,16 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+    }
+    // The token embedding lives in the pack and a prompt reads a row per token: ask the file cache for the whole table
+    // once, whatever the tiers kept in the file (it was warmed only when nothing was, so a spilled pack read it cold).
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        warm_token_table();
+        if (const TensorRef* t = pack_.find("token_embd.weight"))
+            basalt::log::info("basalt deepseek41", "token embedding %.0f MiB warmed for the file cache in %.2f s",
+                              (double) t->bytes / (1024.0 * 1024.0),
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     if (engram_ && engram_->ram_bytes() > 0) {
         const auto t0 = std::chrono::steady_clock::now();

@@ -23,6 +23,9 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
 
+#include <atomic>
+#include <mutex>
+#include <vector>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -505,19 +508,50 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
+        // Embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's). A token's
+        // row is a read of the pack's file, and on a pack whose experts spill to the file the read is cold: a group's rows go
+        // to a few threads, each with its own row scratch, and each writes only its own row of the staging buffer (so the
+        // bytes are the ones one thread would have written). The copy still waits for the group: the next group refills it.
         {
             core::OnDevice here(dev_[0]);
+            constexpr int kEmbedThreads = 4;   // four cold reads at a time: one thread's pread latency is the whole cost
             const int rows = prefillp::kEmbedRows;
             float* const emb = host_->embed.data();
             for (int t0 = 0; t0 < T; t0 += rows) {
                 const int nt = std::min(rows, T - t0);
-                for (int i = 0; i < nt; ++i) {
-                    const int t = t0 + i;
-                    float* row = emb + (size_t) i * kHcMult * n;
-                    if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
-                    else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
-                    for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
+                if (embd != nullptr) {   // precomputed rows (a picture's): a copy, no read
+                    for (int i = 0; i < nt; ++i) {
+                        const int t = t0 + i;
+                        float* row = emb + (size_t) i * kHcMult * n;
+                        std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
+                        for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
+                    }
+                } else {
+                    const int threads = std::min(kEmbedThreads, nt);
+                    std::atomic<int> next{0};
+                    std::mutex err_mu;
+                    std::string first_err;
+                    std::vector<std::vector<uint8_t>> scratch((size_t) threads);
+                    const auto work = [&](int slot) {
+                        for (;;) {
+                            const int i = next.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= nt) return;
+                            const int t = t0 + i;
+                            float* row = emb + (size_t) i * kHcMult * n;
+                            std::string e;
+                            if (!m_.embedding_row(tokens[t], row, scratch[(size_t) slot], e)) {
+                                const std::lock_guard<std::mutex> lk(err_mu);
+                                if (first_err.empty()) first_err = e;
+                                return;
+                            }
+                            for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    for (int i = 1; i < threads; ++i) pool.emplace_back(work, i);
+                    work(0);
+                    for (std::thread& th : pool) th.join();
+                    if (!first_err.empty()) return fail(first_err);
                 }
                 DS_CUDA(cudaMemcpyAsync(cd_[0].x + (size_t) t0 * kHcMult * n, emb,
                                         (size_t) nt * kHcMult * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
