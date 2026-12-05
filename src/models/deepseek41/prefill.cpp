@@ -374,7 +374,11 @@ private:
             const size_t np = std::min(piece, nr - p0);
             float* const rows_f = base + (q & 1) * piece * 256;
             const auto slot0 = std::chrono::steady_clock::now();
+            // The two staging pieces are one host buffer for the model, and in a split both cards stage into them: a piece
+            // may be rewritten only once EVERY card's copy out of it has landed, not just this card's - the #1134 shape
+            // (rows overwritten before their layer read them), on the host side. Both waits are on work already issued.
             DS_CUDA(cudaEventSynchronize(cd.stage_host[q & 1]));
+            if (nc_ > 1) DS_CUDA(cudaEventSynchronize(cd_[(size_t) ((card + 1) % 2)].stage_host[q & 1]));
             auto dequant = [&](size_t r0, size_t r1) {
                 for (size_t r = r0; r < r1; ++r)
                     engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);

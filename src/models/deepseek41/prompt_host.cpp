@@ -64,6 +64,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         bytes_ += count * sizeof(v[0]);
     };
     take(embed, (size_t) prefillp::kEmbedRows * kHcMult * n);
+    // engram_rows: two staging pieces for the Engram rows, shared by both cards in a split; a piece is rewritten
+    // only after every card's copy out of it has landed (prefill.cpp waits on the other card's event too).
     const EngramInfo& en = m.pack().engram;
     if (!en.layers.empty()) {
         const size_t cols = (size_t) en.hash.n_cols();
