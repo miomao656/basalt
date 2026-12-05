@@ -740,7 +740,7 @@ public:
         const bool yielded = pool_yield(b, positions, solo);
         basalt::model::Result r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (!basalt::model::is_refused(r.status)) return r;
         bool noted = false;
         for (const auto& idle : pool_idle(b, solo)) {
             if (!noted)
@@ -749,7 +749,7 @@ public:
             noted = true;
             pool_park(idle.second);
             r = s.kv_back(positions);
-            if (r.status != basalt::model::Status::Refused) return r;
+            if (!basalt::model::is_refused(r.status)) return r;
         }
         return r;
     }
@@ -899,7 +899,7 @@ public:
         const int64_t want = std::min<int64_t>(at + T, runtime_.o.max_context);
         const basalt::model::Result r = rt_.pool_back(b, want, b != 0);
         if (r.ok()) return 0;
-        if (r.status != basalt::model::Status::Refused) {
+        if (!basalt::model::is_refused(r.status)) {
             runtime_.err = r.message;
             return 2;
         }
@@ -930,7 +930,7 @@ public:
         const basalt::model::Result r = rt_.session().decode_window(d);
         if (r.ok() && tree_acc_ >= 0)
             for (int i = 1; i <= tree_acc_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
-        refused_ = r.status == basalt::model::Status::Refused;
+        refused_ = basalt::model::is_refused(r.status);
         if (refused_) basalt::log::warn("basalt serve", "%s", r.message.c_str());
         if (!r.ok()) error_ = r.message;
         return r.ok();
@@ -1209,7 +1209,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions) {
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (!basalt::model::is_refused(r.status)) break;
     }
     return r;
 }
@@ -1220,7 +1220,7 @@ bool SessionRuntime::swap_in(int b) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
-    if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+    if (basalt::model::is_refused(pool_back(b, want, true).status)) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
@@ -1292,7 +1292,7 @@ bool SessionRuntime::next_batch_window() {
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); basalt::model::is_refused(r.status) && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped || !swap_out(*it)) continue;
             r = pool_back(b, want, true);
@@ -1303,7 +1303,7 @@ bool SessionRuntime::next_batch_window() {
             ++ready;
             continue;
         }
-        if (r.status != basalt::model::Status::Refused) {
+        if (!basalt::model::is_refused(r.status)) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
@@ -1341,9 +1341,9 @@ Flow SessionRequest::admit_room() {
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
-    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want);
+    if (batch && basalt::model::is_refused(r.status) && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want);
     if (r.ok()) return Flow::proceed;
-    if (r.status != basalt::model::Status::Refused) {
+    if (!basalt::model::is_refused(r.status)) {
         std::printf("ERR %s\n", r.message.c_str());
         return Flow::error;
     }
@@ -1355,6 +1355,7 @@ Flow SessionRequest::admit_room() {
     } else {
         std::printf("ERR the KV pool has no room for this prompt (%s)\n", r.message.c_str());
     }
+    std::fflush(stdout);   // the answer is out before anything that can block
     return Flow::next;
 }
 
@@ -1549,18 +1550,24 @@ Flow SessionRequest::read_to(int64_t to) {
                 }
             }
         }
-        if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
-            rt_.session().end_prompt();
-            // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
-            if (runtime_.admit_slot >= 0 && rt_.batch_running()) {
+        if (basalt::model::is_refused(r.status)) {   // no room for this prompt: the engine serves on
+            // The answer goes out before the clean-up: end_prompt() syncs every card's stream and destroys the prompt
+            // workspaces, and if that blocks the server must already know why (a stall report would otherwise be the
+            // first word, 60 s later). Only the pool's shortage comes back when another slot ends; asking for room the
+            // workspaces are short of would wait on a slot end that cannot give it.
+            const bool wait_for_room =
+                basalt::model::refusal_waits_for_room(r.status, runtime_.admit_slot >= 0 && rt_.batch_running());
+            if (wait_for_room) {
                 basalt::log::info("basalt serve", "a request of %lld tokens waits for room at %lld (%s)", (long long) n,
                                   (long long) at, r.message.c_str());
                 std::printf("BWAIT %d\n", runtime_.admit_slot);
                 runtime_.admit_slot = -1;
-                return Flow::next;
+            } else {
+                basalt::log::warn("basalt serve", "%s", r.message.c_str());
+                std::printf("ERR %s\n", r.message.c_str());
             }
-            basalt::log::warn("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
+            std::fflush(stdout);   // the server may act on it: the clean-up below can block for seconds
+            rt_.session().end_prompt();
             return Flow::next;
         }
         if (!r.ok()) {

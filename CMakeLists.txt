@@ -665,6 +665,12 @@ if(BUILD_TESTING)
   target_link_libraries(adapter_registry_test PRIVATE model)
   basalt_embed_manifest(adapter_registry_test)
   basalt_cpu_test(NAME adapter_registry_test COMMAND adapter_registry_test)
+  # what a model's refusal means to the serve engine: which shortage waits for a slot end, which ends the request
+  add_executable(status_test tests/model/status_test.cpp)
+  target_include_directories(status_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(status_test PRIVATE warnings)
+  basalt_embed_manifest(status_test)
+  basalt_cpu_test(NAME status_test COMMAND status_test)
   # several sessions' windows as one window of segments, and the composition graphs' eviction (header-only, CPU)
   add_executable(batch_window_test tests/model/batch_window_test.cpp)
   target_include_directories(batch_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
@@ -1270,6 +1276,15 @@ if(BASALT_COPY_EVICTION_MODEL AND Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/copy_eviction_test.py
                           $<TARGET_FILE:basalt> ${BASALT_COPY_EVICTION_MODEL} -- ${BASALT_COPY_EVICTION_ARGS})
   set_tests_properties(copy_eviction_test PROPERTIES TIMEOUT 2400 SKIP_RETURN_CODE 77)
+endif()
+
+# a long cold prompt read beside a second request: both finish, no stall report, the read reaches the prompt (#1317's
+# shape; configure with -DBASALT_DEEPSEEK_MODEL=/path/to/deepseek41.basalt)
+if(BASALT_DEEPSEEK_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME deepseek_long_read_soak_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/deepseek_long_read_soak_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_DEEPSEEK_MODEL})
+  set_tests_properties(deepseek_long_read_soak_test PROPERTIES TIMEOUT 2400 SKIP_RETURN_CODE 77)
 endif()
 
 # a DeepSeek prompt read's stall report names the layer the read was in: freeze the engine past --stall-seconds and the

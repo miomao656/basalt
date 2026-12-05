@@ -73,10 +73,21 @@ struct TokenizerSpec {
 };
 
 /// Outcome of a model operation.
-/// Refused: the request cannot run (no room for its positions or its prompt's workspaces) and the session holds what it
-/// held before it; the engine serves on: a batch admission beside running slots waits for room (BWAIT), any other request
-/// ends with ERR. Error: the session cannot go on.
-enum class Status { Ok, NotImplemented, Error, Refused };
+/// Refused: the request cannot run (no room for its prompt's workspaces) and the session holds what it held before it;
+/// the engine serves on. RefusedRoom: no room for the positions the request needs (its KV), which another request's end
+/// can give back; that is the only refusal the engine waits on (BWAIT), so a shortage no slot end can cure is not
+/// mistaken for one it can. Error: the session cannot go on.
+enum class Status { Ok, NotImplemented, Error, Refused, RefusedRoom };
+
+/// Whether `s` means "no room now" (the engine serves on, the session holds what it held): both refusal kinds.
+inline bool is_refused(Status s) { return s == Status::Refused || s == Status::RefusedRoom; }
+/// Whether the room `s` reports missing comes back when another slot ends: only the KV pool's, not the workspaces'.
+inline bool room_returns_with_a_slot(Status s) { return s == Status::RefusedRoom; }
+/// Whether a prompt chunk the model refused waits for room instead of ending the request: the serve engine answers
+/// `BWAIT` (and asks again when a slot ends) only for a shortage a slot end can cure, and beside another slot.
+inline bool refusal_waits_for_room(Status s, bool batch_admission) {
+    return room_returns_with_a_slot(s) && batch_admission;
+}
 
 struct Result {
     Status status = Status::Ok;

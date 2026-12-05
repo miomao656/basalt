@@ -1253,11 +1253,12 @@ private:
         }
         return {status, err};
     }
-    // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
+    // The prompt workspaces found no room: refused (no slot end gives them back), as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err) {
         for (int c = 0; c < nc_; ++c)
-            if (op_[(size_t) c]->kv_pool_short()) return prompt_no_room(err);
+            // the pool is short: a running slot's end gives those positions back, so this is the refusal that waits
+            if (op_[(size_t) c]->kv_pool_short()) return prompt_failed(err, model::Status::RefusedRoom);
         return prompt_failed(err);
     }
 
