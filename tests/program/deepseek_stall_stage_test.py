@@ -39,9 +39,10 @@ def main() -> int:
     ids = [5] * READ_TOKENS + [9, 13, 5]
     with tempfile.TemporaryDirectory(prefix="deepseek_stall_") as tmp:
         log = Path(tmp) / "engine.log"
+        stalls = Path(tmp) / "stalls"
         eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "1",
                       "--max-context", "131072", "--spec", "0", "--stall-seconds", str(args.stall_seconds),
-                      *extra], log)
+                      "--stall-stacks", "--stall-dump", str(stalls), *extra], log)
         frozen = False
         try:
             eng.send("SGEN 0 8 temperature=0 " + ",".join(map(str, ids)))
@@ -66,6 +67,18 @@ def main() -> int:
                 raise AssertionError(f"the report does not name the layer of the read: {report[0]}")
             if code != 70:
                 raise AssertionError(f"a stall exits 70, not {code}")
+            dumps = sorted(stalls.glob("basalt-stall-*.txt")) if stalls.is_dir() else []
+            if not dumps:
+                raise AssertionError(f"--stall-stacks wrote no dump under {stalls}:\n{text[-3000:]}")
+            stacks = dumps[-1].read_text(errors="replace")
+            blocks = stacks.count("thread ")
+            if blocks < 3:
+                raise AssertionError(f"the dump names {blocks} threads, not the engine's threads:\n{stacks[:2000]}")
+            if "frames" not in stacks:
+                raise AssertionError(f"the dump has no frames:\n{stacks[:2000]}")
+            if "did not answer" in stacks:
+                raise AssertionError(f"a thread could not answer the dump:\n{stacks[:4000]}")
+            print(f"stacks: {blocks} thread blocks in {dumps[-1].name}", flush=True)
             print("deepseek_stall_stage_test: PASS", flush=True)
             return 0
         finally:

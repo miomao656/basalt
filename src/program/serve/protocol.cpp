@@ -5,6 +5,13 @@
 #include "basalt_git.h"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/thread_stack.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
+
+#include <cstdio>
+#include <filesystem>
+#include <string>
 
 namespace basalt::program::serve {
 
@@ -43,6 +50,31 @@ void disk_wait_threads(std::FILE* f) {
                                "direct (--ple-io ram), or a drive too slow for the reads asked of it" : "");
 }
 
+// --stall-stacks: every thread's stack at the stall, in one file the report names (the GPU's entries keep the engine's
+// own parts, which say what each part was doing; the stacks say where the parts were).
+namespace {
+void dump_stacks() {
+    namespace fs = std::filesystem;
+    const basalt::core::Diag& dg = basalt::core::diagnostics();
+    const std::string dir = dg.stall_dump.empty() ? std::string("basalt-stalls") : dg.stall_dump;
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) {
+        basalt::log::warn("basalt serve", "--stall-dump %s: %s", dir.c_str(), ec.message().c_str());
+        return;
+    }
+    const int64_t now = basalt::core::progress_now_ms();
+    const std::string path = dir + "/basalt-stall-" + std::to_string((long long) basalt::platform::process_id()) + "-" +
+                             std::to_string((long long) now) + ".txt";
+    if (std::FILE* f = basalt::platform::open_file_utf8(path, "w")) {
+        std::fprintf(f, "basalt serve: threads at the stall (engine %s)\n", BASALT_VERSION);
+        const int n = basalt::platform::dump_thread_stacks(f, 32, 2000);
+        std::fclose(f);
+        basalt::log::error("basalt serve", "stall: %d thread stacks written to %s", n, path.c_str());
+    }
+}
+}  // namespace
+
 void stall_report(std::FILE* f, uint64_t layers_during) {
     basalt::core::Progress& p = basalt::core::progress();
     std::fprintf(f, "basalt serve: error: stall report (engine %s): stage \"%s\" for %lld s; %llu layers served since the "
@@ -62,6 +94,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
                      m.commit_mib,
                      "in swap", m.avail_mib, m.faults, "major page faults so far"
         );
+        if (basalt::core::diagnostics().stall_stacks) dump_stacks();
         std::fflush(f);
     }
 }
@@ -433,6 +466,15 @@ int Runtime::init_protocol() {
 
 int Runtime::announce() {
     print_info();
+    {
+        // --stall-stacks: the signal a thread answers the dump with must be installed before a request can stall
+        const basalt::core::Diag& dg = basalt::core::diagnostics();
+        if (dg.stall_stacks && !basalt::platform::thread_stacks_supported())
+            basalt::log::warn("basalt serve", "--stall-stacks: this platform has no thread-stack dump; the stall report "
+                              "keeps its own parts");
+        else if (dg.stall_stacks && !basalt::platform::install_thread_stacks())
+            basalt::log::warn("basalt serve", "--stall-stacks: the dump could not install its signal handler");
+    }
     {
         std::string ends;
         for (const int64_t id : o.eos_ids) ends += (ends.empty() ? "" : ",") + std::to_string((long long) id);

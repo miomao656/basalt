@@ -187,6 +187,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             basalt::core::diagnostics().trace_gap_ms = ms;
         }
         else if (a == "--trace-dir") basalt::core::diagnostics().trace_dir = next("--trace-dir");
+        else if (a == "--stall-stacks") basalt::core::diagnostics().stall_stacks = true;
+        else if (a == "--stall-dump") basalt::core::diagnostics().stall_dump = next("--stall-dump");
         else if (a == "--stop-eos") o.stop_eos = true;
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
