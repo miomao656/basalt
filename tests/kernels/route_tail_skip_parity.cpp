@@ -61,9 +61,14 @@ int main(int argc, char** argv) {
     for (auto& t : d_tab) cudaMalloc(&t, kMaxExperts * 4);
     cudaMemset(d_cnt, 0, 3 * 8);
     long bad = 0, dropped = 0, total = 0, missed = 0;
-    for (int it = 0; it < 6000; ++it) {
+    long wide_bad = 0, wide_total = 0, wide_dropped = 0;
+    for (int it = 0; it < 6400; ++it) {
         const int kExperts = kGeometries[it % 3].experts, kTop = kGeometries[it % 3].top;
-        const int nt = 1 + (int) (rng() % kMaxT), n = nt * kTop, R = 1 + (int) (rng() % (kTop - 1));
+        // The first phase keeps a window at or below one blockful of entries; the second goes past it - 9 to 64 rows of
+        // up to 16 entries, 1,024 at the widest - which the kernel used to refuse without a word.
+        const bool wide = it >= 6000;
+        const int nt = wide ? 9 + (int) (rng() % 56) : 1 + (int) (rng() % kMaxT);
+        const int n = nt * kTop, R = 1 + (int) (rng() % (kTop - 1));
         const int ntab = 1 + (int) (rng() % ResidentTabs::kMax);
         const int pool = kTop + 2 + (int) (rng() % 60);   // a small pool of experts so the tokens share them
         std::vector<std::vector<int32_t>> tab(ntab, std::vector<int32_t>(kExperts));
@@ -111,14 +116,27 @@ int main(int argc, char** argv) {
         cudaMemcpy(gi.data(), d_ids, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(gw.data(), d_w, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(c, d_cnt, sizeof c, cudaMemcpyDeviceToHost);
+        const long bad_before = bad;
         for (int i = 0; i < n; ++i) bad += gi[i] != want[i] || std::memcmp(&gw[i], &wantw[i], 4) != 0;
         bad += (long) c[0] != n || (long) c[1] != want_miss || (long) c[2] != want_drop;
+        if (wide) {
+            wide_bad += bad - bad_before;
+            wide_total += n;
+            wide_dropped += want_drop;
+        }
         total += n;
         missed += want_miss;
         dropped += want_drop;
     }
     std::printf("route_tail_skip_parity: %ld of %ld entries dropped (%ld held by no GPU), %ld mismatches\n", dropped, total,
                 missed, bad);
+    std::printf("route_tail_skip_parity: wide windows (past one blockful): %ld entries, %ld dropped, %ld mismatches\n",
+                wide_total, wide_dropped, wide_bad);
+    if (wide_total < 1000 || wide_dropped == 0) {
+        std::printf("route_tail_skip_parity: the wide phase did not exercise the rule (total %ld, dropped %ld)\n", wide_total,
+                    wide_dropped);
+        return 1;
+    }
     if (bench) {
         ResidentTabs held;
         for (auto* t : d_tab) held.add(t);

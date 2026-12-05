@@ -28,8 +28,11 @@ struct ResidentTabs {
     }
 };
 
-/// The most window entries (tokens x k) one route_tail_skip call takes.
-constexpr int kRouteTailSkipMax = 128;
+/// The most window entries (tokens x k) one route_tail_skip call takes: a window is at most 64 rows of a router's k
+/// (1,024 entries at k=16), and this leaves headroom for a wider batch instead of a silent no-op.
+constexpr int kRouteTailSkipMax = 4096;
+/// The threads one block runs: the entries are walked in strides of this, so the window's width is not the block's size.
+constexpr int kRouteTailSkipThreads = 256;
 
 /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
 ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {
@@ -53,8 +56,9 @@ ROUTE_LOSSY_HD inline bool route_tail_drop(const int32_t* ids, const uint8_t* ta
 }
 
 /// --route-tail-skip: an entry whose expert no GPU holds and that every entry naming that expert ranks `rank` or lower by
-/// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. n_entries <= 128;
-/// rank outside 1..k-1 leaves the window as it is.
+/// router weight in its token (0-based, of k) gets id -1 and weight 0; the other weights are kept. The rule is
+/// window-wide, so the kernel keeps one flag per expert ("every entry naming it is in its tail") and walks the entries in
+/// strides; rank outside 1..k-1 leaves the window as it is.
 /// counts (device, optional): [0] entries, [1] entries no GPU holds, [2] entries dropped (added to).
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
                      unsigned long long* counts, void* stream);
